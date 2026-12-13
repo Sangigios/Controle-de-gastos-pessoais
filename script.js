@@ -1,14 +1,14 @@
-// MODIFICADO: Chaves com sufixo '_app2' para isolar o segundo aplicativo
+// Chaves isoladas para o segundo aplicativo
 let SCRIPT_URL = localStorage.getItem('mySheetsUrl_app2') || "";
 
 if (SCRIPT_URL) {
     document.getElementById('sheetsUrlInput').value = SCRIPT_URL;
 }
 
-// MODIFICADO: Puxa as dívidas da nova chave independente
 let debts = JSON.parse(localStorage.getItem('myDebts_app2')) || [];
+let isSyncing = false; // Trava para evitar envios simultâneos duplicados
 
-// Define data local de hoje no input sem quebrar fuso horário
+// Define data local de hoje no input
 const hojeLocal = new Date();
 const ano = hojeLocal.getFullYear();
 const mes = String(hojeLocal.getMonth() + 1).padStart(2, '0');
@@ -31,7 +31,7 @@ function saveSettings() {
     } else {
         localStorage.setItem('mySheetsUrl_app2', urlValue);
         SCRIPT_URL = urlValue;
-        alert("Configuração de nuvem salva com sucesso! Sincronizando dados...");
+        alert("Configuração de nuvem salva! Sincronizando dados...");
         carregarDadosDaPlanilha();
     }
     toggleSettingsPanel();
@@ -40,22 +40,28 @@ function saveSettings() {
 // --- FUNÇÕES DE INTEGRAÇÃO COM O GOOGLE SHEETS ---
 
 function carregarDadosDaPlanilha() {
-    if (!SCRIPT_URL) return;
+    if (!SCRIPT_URL || isSyncing) return;
 
     fetch(SCRIPT_URL)
         .then(response => response.json())
         .then(data => {
             if (Array.isArray(data)) {
-                // Garante que cada item tenha um ID válido e único tratado como string/número coeso
-                debts = data.map(debt => ({
-                    ...debt,
-                    id: String(debt.id),
-                    value: parseFloat(debt.value) || 0
-                }));
+                // Filtra possíveis duplicatas acidentais pelo ID antes de carregar
+                const uniqueMap = new Map();
+                data.forEach(debt => {
+                    if (debt.id && debt.description) {
+                        uniqueMap.set(String(debt.id), {
+                            ...debt,
+                            id: String(debt.id),
+                            value: parseFloat(debt.value) || 0
+                        });
+                    }
+                });
+                
+                debts = Array.from(uniqueMap.values());
                 saveToLocalStorage();
                 renderDebts();
                 checkDebtsDueToday();
-                console.log("Dados sincronizados da planilha com sucesso!");
             }
         })
         .catch(error => console.error("Erro ao carregar dados da planilha:", error));
@@ -64,7 +70,7 @@ function carregarDadosDaPlanilha() {
 function sincronizarComPlanilha() {
     if (!SCRIPT_URL) return;
 
-    console.log("Sincronizando com a planilha em segundo plano...");
+    isSyncing = true;
     
     fetch(SCRIPT_URL, {
         method: "POST",
@@ -74,8 +80,14 @@ function sincronizarComPlanilha() {
         })
     })
     .then(res => res.json())
-    .then(data => console.log("Planilha atualizada:", data))
-    .catch(err => console.error("Erro na sincronização:", err));
+    .then(data => {
+        console.log("Planilha atualizada:", data);
+        isSyncing = false;
+    })
+    .catch(err => {
+        console.error("Erro na sincronização:", err);
+        isSyncing = false;
+    });
 }
 
 // --- FUNÇÕES CORE DO SISTEMA ---
@@ -85,7 +97,7 @@ function handleFormSubmit(event) {
 
     const editIdInput = document.getElementById('editDebtId').value;
     const dateInput = document.getElementById('debtDate').value;
-    const descInput = document.getElementById('debtDescription').value;
+    const descInput = document.getElementById('debtDescription').value.trim();
     const valueInput = parseFloat(document.getElementById('debtValue').value);
     const isRecurrent = document.getElementById('debtRecurrent').checked;
 
@@ -106,9 +118,8 @@ function handleFormSubmit(event) {
         });
         cancelEdit();
     } else {
-        // CORREÇÃO: Cria ID único combinando Timestamp com um número aleatório
         const newDebt = {
-            id: String(Date.now() + Math.floor(Math.random() * 10000)),
+            id: `${Date.now()}-${Math.floor(Math.random() * 100000)}`,
             date: formatDateToDisplay(dateInput),
             rawDate: dateInput,
             description: descInput,
@@ -173,7 +184,6 @@ function deleteDebt(id) {
             cancelEdit();
         }
 
-        // CORREÇÃO: Compara os IDs convertidos em string para garantir remoção de apenas 1 item
         debts = debts.filter(debt => String(debt.id) !== String(id));
         saveToLocalStorage();
         renderDebts();
@@ -183,7 +193,7 @@ function deleteDebt(id) {
 
 function togglePaid(id) {
     debts = debts.map(debt => {
-        if(String(debt.id) === String(id)) {
+        if (String(debt.id) === String(id)) {
             return { ...debt, paid: !debt.paid };
         }
         return debt;
@@ -205,11 +215,9 @@ function saveToLocalStorage() {
 
 function formatDateToDisplay(dateString) {
     if (!dateString) return '';
-    
     if (dateString.includes('T')) {
         dateString = dateString.split('T')[0];
     }
-    
     const [year, month, day] = dateString.split('-');
     return `${day}/${month}/${year}`;
 }
@@ -239,7 +247,7 @@ function renderDebts() {
 
     filteredDebts.forEach(debt => {
         const tr = document.createElement('tr');
-        if(debt.paid) tr.classList.add('row-paid');
+        if (debt.paid) tr.classList.add('row-paid');
 
         let dataExibicao = debt.date;
         if (dataExibicao && dataExibicao.includes('T')) {
@@ -264,8 +272,12 @@ function renderDebts() {
     });
 }
 
-// CORREÇÃO: Cópia blindada de recorrentes usando IDs únicos e checagem de nome + valor
 function generateNextMonthDebts() {
+    if (isSyncing) {
+        alert("Aguarde a sincronização atual terminar antes de copiar novamente.");
+        return;
+    }
+
     const hoje = new Date();
     const anoAtual = hoje.getFullYear();
     const mesAtual = hoje.getMonth(); 
@@ -299,8 +311,13 @@ function generateNextMonthDebts() {
             return dMonth === mesProximo && dYear === anoProximo;
         });
 
+        // Evita duplicar até mesmo dentro da mesma execução caso já exista uma sujeira no mês atual
+        const descricoesProcessadas = new Set();
+
         recurrentDebtsFromThisMonth.forEach(debt => {
-            // Checa por descrição limpa E valor para evitar cópias falsas
+            const chaveUnica = `${debt.description.trim().toLowerCase()}_${parseFloat(debt.value)}`;
+            if (descricoesProcessadas.has(chaveUnica)) return;
+
             const jaExiste = debtsAlreadyInNextMonth.some(nextDebt => 
                 nextDebt.description.trim().toLowerCase() === debt.description.trim().toLowerCase() &&
                 parseFloat(nextDebt.value) === parseFloat(debt.value)
@@ -318,18 +335,18 @@ function generateNextMonthDebts() {
                 const nextDay = String(itemDate.getDate()).padStart(2, '0');
                 const nextRawDate = `${nextYear}-${nextMonth}-${nextDay}`;
 
-                // ID aleatório forte para garantir que NUNCA repita ID
                 const clonedDebt = {
-                    id: String(Date.now() + Math.floor(Math.random() * 100000)), 
+                    id: `${Date.now()}-${count}-${Math.floor(Math.random() * 100000)}`, 
                     date: `${nextDay}/${nextMonth}/${nextYear}`,
                     rawDate: nextRawDate,
-                    description: debt.description,
+                    description: debt.description.trim(),
                     value: debt.value,
                     paid: false,       
                     recurrent: true    
                 };
 
                 debts.push(clonedDebt);
+                descricoesProcessadas.add(chaveUnica);
                 count++;
             }
         });
@@ -341,7 +358,7 @@ function generateNextMonthDebts() {
         if (count === 0) {
             alert("As dívidas recorrentes deste mês já tinham sido copiadas para o mês seguinte.");
         } else {
-            alert(`Sucesso! ${count} dívidas recorrentes foram replicadas para o próximo mês.`);
+            alert(`Sucesso! ${count} dívida(s) recorrente(s) replicada(s) para o próximo mês.`);
         }
     }
 }
@@ -351,7 +368,6 @@ function checkDebtsDueToday() {
     const ano = hoje.getFullYear();
     const mes = String(hoje.getMonth() + 1).padStart(2, '0');
     const dia = String(hoje.getDate()).padStart(2, '0');
-    
     const dataHojeFormatada = `${ano}-${mes}-${dia}`;
 
     const dividasDeHoje = debts.filter(debt => {
@@ -379,7 +395,7 @@ function closeCustomAlert() {
     document.getElementById('customAlertModal').style.display = 'none';
 }
 
-// Inicialização síncrona local
+// Inicialização
 renderDebts();
 
 if (!SCRIPT_URL) {
